@@ -1,21 +1,36 @@
 # CalcMate AI
 
-CalcMate AI is a beginner-friendly conversational calculator built with **Python** and **Streamlit**. Stage 2 adds rule-based **Natural Language Understanding** (no external AI API yet).
+CalcMate AI is a beginner-friendly conversational calculator built with **Python**, **Streamlit**, and the official **Google GenAI SDK**.
+
+Stage 3 adds **hybrid Gemini AI intent understanding** (`gemini-3.5-flash-lite`) on top of Stage 1 (guided chat) and Stage 2 (local rule-based parser). Gemini is used **only** to interpret flexible natural-language questions — **Python always performs the actual calculation**.
 
 ## Features
 
-- Friendly welcome message with both guided chat and natural-language input
-- Understands plain-English calculation requests such as:
-  - `Calculate 25 plus 35`
-  - `Multiply 12 by 8`
-  - `Divide 100 by 4`
-  - `Subtract 25 from 90`
-- Also supports short expressions like `25 + 35`, `12 x 8`, `100 / 4`, and `90 - 25`
-- Supports **Addition**, **Subtraction**, **Multiplication**, and **Division**
-- Displays the answer and offers a **step-by-step explanation**
-- Validates invalid inputs, rejects unsupported multi-number requests cleanly, and blocks division by zero
-- Keeps chat history during the session
-- Supports typing `reset` anytime or clicking **Clear Chat** in the sidebar
+- **Stage 1 — Guided Calculator:** Choose Addition, Subtraction, Multiplication, or Division (`1`–`4`, name, or symbol), enter numbers step by step, and pick direct or step-by-step output.
+- **Stage 2 — Local Natural-Language Parser:** Instantly solves straightforward phrases and expressions offline (`Calculate 25 plus 35`, `Subtract 25 from 90`, `12 x 8`, `100 / 4`).
+- **Stage 3 — Gemini AI Intent Understanding:** Understands flexible phrasing, word numbers, and simple word problems (e.g., `Share 48 apples equally among 6 friends`, `What is twenty-five plus thirty-five?`).
+- **Accurate Math & Safety:** Python (`calculator/operations.py`) executes every calculation, formats results cleanly, blocks division by zero, and validates every Gemini JSON response strictly.
+- **Graceful Fallback:** Timeouts, quota errors, unavailable models, invalid responses, or a missing API key never crash the app — Stage 1 and Stage 2 keep working.
+- **Session Chat History:** Preserves conversation history, supports typing `reset` anytime, and provides a **Clear Chat** sidebar button.
+
+## Stage 3 Architecture
+
+```text
+User message
+   │
+   ├─► 1. Reset command? ("reset", "cancel", ...)    ──► Reset current problem (local)
+   ├─► 2. Stage 2 regex parser (nlp_parser.py)       ──► operations.calculate() (local, instant)
+   ├─► 3. Simple guided reply? ("1", "12", "yes")    ──► Stage 1 handler (local)
+   └─► 4. Flexible sentence? (gemini_service.py)     ──► Gemini extracts intent ONLY (JSON)
+                                                           │
+                                                           ▼
+                                                     Strict Python validation
+                                                     (operation + 2 finite numbers)
+                                                           │
+                                                           ▼
+                                                     calculator/operations.py
+                                                     computes the exact answer
+```
 
 ## Project Structure
 
@@ -23,9 +38,14 @@ CalcMate AI is a beginner-friendly conversational calculator built with **Python
 CalcMate-AI/
 ├── app.py                     # Streamlit chat UI and conversation flow
 ├── calculator/
-│   ├── nlp_parser.py          # Rule-based natural-language math parser
-│   └── operations.py          # Pure Python math and step-by-step explanation logic
+│   ├── gemini_service.py      # Stage 3 Gemini intent parser (google-genai SDK)
+│   ├── nlp_parser.py          # Stage 2 rule-based natural-language parser
+│   └── operations.py          # Stage 1 pure Python math and step-by-step logic
+├── test_api_connection.py     # Quick Gemini API connectivity check
+├── test_gemini.py             # Gemini SDK test (uses gemini-3.5-flash-lite)
 ├── requirements.txt           # Python dependencies
+├── .env                       # Local secret key (ignored by Git — never commit!)
+├── .gitignore                 # Protects .env and virtual environments
 └── README.md                  # Project guide and setup instructions
 ```
 
@@ -41,7 +61,16 @@ CalcMate-AI/
    ```powershell
    pip install -r requirements.txt
    ```
-4. Start the app:
+4. Configure your Gemini API key in a `.env` file in the project root (do **not** commit `.env` to Git):
+   ```text
+   GEMINI_API_KEY=your_api_key_here
+   ```
+   *(The app still runs Stage 1 and Stage 2 locally even if `.env` is missing.)*
+5. *(Optional)* Test Gemini connectivity:
+   ```powershell
+   python test_api_connection.py
+   ```
+6. Start the app:
    ```powershell
    streamlit run app.py
    ```
@@ -49,6 +78,14 @@ CalcMate-AI/
 Streamlit will open the app in your browser (usually at `http://localhost:8501`).
 
 ## Quick Manual Test Checklist
+
+### Flexible AI Understanding (Stage 3)
+- `Share 48 apples equally among 6 friends` -> understood via Gemini AI as `48 ÷ 6 = 8`, then reply `yes` -> expect 4-step explanation.
+- `What is twenty-five plus thirty-five?` -> understood via Gemini AI as `25 + 35 = 60`.
+- `Take 18 out of 75` -> understood via Gemini AI as `75 - 18 = 57`.
+- `If I split 10 candies among 0 friends` -> understood as `10 ÷ 0`, safely blocked by Python's division-by-zero check.
+- `What is the square root of 144?` -> friendly unsupported message (only `+`, `-`, `×`, `÷` with two numbers).
+- `Hello, how are you?` -> friendly non-math message + operation menu.
 
 ### Natural Language (Stage 2)
 - `Calculate 25 plus 35` -> expect `25 + 35 = 60`, then reply `yes` -> expect 4-step explanation.
@@ -69,7 +106,13 @@ Streamlit will open the app in your browser (usually at `http://localhost:8501`)
 - **Restart:** Type `reset` mid-conversation -> expect the flow to return to choosing an operation.
 - **Clear Chat:** Click **Clear Chat** in the sidebar -> expect chat history to reset to the welcome message.
 
+## Security Notes
+
+- `GEMINI_API_KEY` is loaded from `.env` via `python-dotenv` and is never displayed in the UI, printed to logs, or hardcoded in source files.
+- `.gitignore` excludes `.env`, `.venv/`, and `.streamlit/secrets.toml`.
+- All numerical answers are computed by Python (`calculator/operations.py`), never by Gemini.
+
 ## Next Milestones (Future)
 
-- Accept full math sentences (e.g., `"What is 25% of 80?"`)
-- Add GenAI integration for natural explanations and word problems
+- Support multi-step expressions and additional operations (percentages, powers, square roots)
+- Add automated Streamlit UI tests and conversation history export

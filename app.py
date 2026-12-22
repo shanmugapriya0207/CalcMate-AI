@@ -7,6 +7,7 @@ All math calculations live in calculator/operations.py.
 import math
 import streamlit as st
 
+from calculator.gemini_service import parse_with_gemini
 from calculator.nlp_parser import (
     extract_numbers,
     looks_like_math_request,
@@ -118,11 +119,11 @@ def get_welcome_message():
     """Return the friendly opening message shown when a new chat starts."""
     return (
         "Hi there! Welcome to **CalcMate AI** — your friendly math chat assistant.\n\n"
-        "You can type a question directly, such as:\n"
+        "You can type a question in plain English, such as:\n"
         "- `Calculate 25 plus 35`\n"
-        "- `Multiply 12 by 8`\n"
-        "- `Divide 100 by 4`\n"
-        "- `Subtract 25 from 90`\n\n"
+        "- `Subtract 25 from 90`\n"
+        "- `Share 48 apples equally among 6 friends`\n"
+        "- `What is twenty-five plus thirty-five?`\n\n"
         "Or choose an operation for a guided step-by-step chat:\n\n"
         f"{get_operation_menu()}\n\n"
         "You can reply with the name (like `Addition`), the number (`1`), or the symbol (`+`)."
@@ -284,6 +285,11 @@ def handle_natural_language_request(parsed):
     first_number = parsed["first_number"]
     second_number = parsed["second_number"]
     symbol = OPERATIONS[operation]["symbol"]
+    source_note = (
+        " *(understood via Gemini AI; calculated with Python)*"
+        if parsed.get("source") == "gemini"
+        else ""
+    )
 
     num1 = format_number(first_number)
     num2 = format_number(second_number)
@@ -293,7 +299,8 @@ def handle_natural_language_request(parsed):
     except ValueError as error:
         reset_calculation_state()
         return (
-            f"I understood that as **`{num1} {symbol} {num2}`**, but I couldn't solve it:\n\n"
+            f"I understood that as **`{num1} {symbol} {num2}`**{source_note}, "
+            "but I couldn't solve it:\n\n"
             f"{error}\n\n"
             "Try asking another calculation (like `Divide 100 by 4`) or choose an operation:\n\n"
             f"{get_operation_menu()}"
@@ -308,13 +315,65 @@ def handle_natural_language_request(parsed):
     st.session_state.stage = "offer_steps"
 
     return (
-        f"I understood that as **`{num1} {symbol} {num2}`**.\n\n"
+        f"I understood that as **`{num1} {symbol} {num2}`**{source_note}.\n\n"
         f"### Answer\n\n"
         f"`{num1} {symbol} {num2}` = **{answer}**\n\n"
         "Would you like a **step-by-step explanation**?\n"
         "- Reply **`yes`** (or **`steps`**) to see the steps.\n"
         "- Reply **`no`** if you're all set.\n"
         "- Or type a new calculation (like `Multiply 12 by 8`) or choose an operation (`1`–`4`)."
+    )
+
+
+def should_try_gemini(user_text, stage):
+    """Return True only when the message looks like a free-form request.
+
+    Prevents unnecessary API calls for guided menu replies, numbers, yes/no
+    confirmations, and single-word typos.
+    """
+    cleaned = user_text.strip()
+    lowered = cleaned.lower()
+    word_count = len(cleaned.split())
+
+    if not cleaned:
+        return False
+
+    if stage == "choose_operation" and parse_operation(cleaned) is not None:
+        return False
+    if stage in ("get_first_number", "get_second_number"):
+        if parse_number(cleaned) is not None:
+            return False
+        # Require a phrase-like message before interrupting guided number entry
+        return word_count >= 3
+    if stage == "choose_answer_mode":
+        if parse_answer_mode(cleaned) is not None:
+            return False
+        return word_count >= 3
+    if stage == "offer_steps":
+        if (
+            lowered in YES_STEP_CHOICES
+            or lowered in NO_STEP_CHOICES
+            or parse_operation(cleaned) is not None
+        ):
+            return False
+
+    return word_count >= 2 or looks_like_math_request(cleaned)
+
+
+def format_unsupported_reply(message, stage):
+    """Build a friendly response when Gemini marks a request as unsupported."""
+    if stage == "choose_operation":
+        return (
+            f"{message}\n\n"
+            "Right now I can solve one calculation with **two numbers** using "
+            "Addition, Subtraction, Multiplication, or Division.\n\n"
+            "Try a request like `Calculate 25 plus 35` or choose an operation:\n\n"
+            f"{get_operation_menu()}"
+        )
+    return (
+        f"{message}\n\n"
+        "Right now I can solve one calculation with **two numbers** (`+`, `-`, `×`, `÷`). "
+        "You can keep answering the current prompt or type `reset` to start over."
     )
 
 
@@ -422,10 +481,46 @@ def generate_reply(user_text):
             f"{get_operation_menu()}"
         )
 
-    # Try natural-language parsing first so users can ask math questions anytime
+    # 1. Try fast local Stage 2 regex parsing first (no API call needed)
     parsed_request = parse_math_request(user_text)
     if parsed_request is not None:
         return handle_natural_language_request(parsed_request)
+
+    stage = st.session_state.stage
+
+    # 2. Try Stage 3 Gemini AI for flexible natural-language questions
+    if should_try_gemini(user_text, stage):
+        gemini_result = parse_with_gemini(user_text)
+        status = gemini_result.get("status")
+
+        if status == "ok":
+            return handle_natural_language_request(gemini_result)
+
+        if status == "unsupported":
+            return format_unsupported_reply(gemini_result["message"], stage)
+
+        if status == "not_math" and stage == "choose_operation":
+            return (
+                f"{gemini_result['message']}\n\n"
+                "Try asking a math question like `Share 48 apples equally among 6 friends`, "
+                "or choose an operation:\n\n"
+                f"{get_operation_menu()}"
+            )
+
+        if status == "error":
+            # Preserve the clear local multi-number hint if Gemini is unavailable
+            if len(extract_numbers(user_text)) > 2 and looks_like_math_request(user_text):
+                return (
+                    "Right now I can solve one calculation with **two numbers** at a time "
+                    "(for example, `Calculate 25 plus 35` or `Divide 100 by 4`).\n\n"
+                    "Please split your problem into smaller steps and try again!"
+                )
+            if stage == "choose_operation":
+                return (
+                    f"{gemini_result['message']}\n\n"
+                    "You can still type a direct question or choose an operation:\n\n"
+                    f"{get_operation_menu()}"
+                )
 
     # Give a clear hint when the user enters 3+ numbers in one message
     if len(extract_numbers(user_text)) > 2 and looks_like_math_request(user_text):
@@ -434,8 +529,6 @@ def generate_reply(user_text):
             "(for example, `Calculate 25 plus 35` or `Divide 100 by 4`).\n\n"
             "Please split your problem into smaller steps and try again!"
         )
-
-    stage = st.session_state.stage
 
     if stage == "choose_operation":
         return handle_operation_step(user_text)
@@ -466,15 +559,15 @@ def render_sidebar():
         st.subheader("Try Natural Language")
         st.markdown(
             "- `Calculate 25 plus 35`\n"
-            "- `Multiply 12 by 8`\n"
-            "- `Divide 100 by 4`\n"
-            "- `Subtract 25 from 90`"
+            "- `Subtract 25 from 90`\n"
+            "- `Share 48 apples among 6 friends`\n"
+            "- `What is twenty plus fifteen?`"
         )
         st.subheader("Helpful Tips")
         st.markdown(
-            "- Type a question directly or follow the guided menu.\n"
+            "- Simple math phrases run locally; flexible word questions use **Gemini AI** to understand intent.\n"
+            "- All calculations are performed accurately in **Python**.\n"
             "- Type `reset` anytime to restart the current problem.\n"
-            "- Decimals (like `3.5`) and negative numbers (like `-8`) are supported.\n"
             "- Division by `0` is safely blocked."
         )
         st.divider()
