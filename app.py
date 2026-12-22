@@ -7,6 +7,11 @@ All math calculations live in calculator/operations.py.
 import math
 import streamlit as st
 
+from calculator.nlp_parser import (
+    extract_numbers,
+    looks_like_math_request,
+    parse_math_request,
+)
 from calculator.operations import OPERATIONS, build_steps, calculate, format_number
 
 
@@ -66,6 +71,38 @@ STEP_BY_STEP_CHOICES = {
 
 RESET_COMMANDS = {"reset", "restart", "start over", "cancel"}
 
+YES_STEP_CHOICES = {
+    "y",
+    "yes",
+    "yeah",
+    "yup",
+    "sure",
+    "please",
+    "ok",
+    "okay",
+    "show",
+    "show steps",
+    "step",
+    "steps",
+    "step by step",
+    "step-by-step",
+    "step-by-step explanation",
+    "explain",
+    "explanation",
+    "detailed",
+}
+
+NO_STEP_CHOICES = {
+    "n",
+    "no",
+    "nope",
+    "skip",
+    "no thanks",
+    "thanks",
+    "thank you",
+    "done",
+}
+
 
 def get_operation_menu():
     """Return the formatted list of supported operations."""
@@ -81,7 +118,12 @@ def get_welcome_message():
     """Return the friendly opening message shown when a new chat starts."""
     return (
         "Hi there! Welcome to **CalcMate AI** — your friendly math chat assistant.\n\n"
-        "Which operation would you like to solve today?\n\n"
+        "You can type a question directly, such as:\n"
+        "- `Calculate 25 plus 35`\n"
+        "- `Multiply 12 by 8`\n"
+        "- `Divide 100 by 4`\n"
+        "- `Subtract 25 from 90`\n\n"
+        "Or choose an operation for a guided step-by-step chat:\n\n"
         f"{get_operation_menu()}\n\n"
         "You can reply with the name (like `Addition`), the number (`1`), or the symbol (`+`)."
     )
@@ -163,7 +205,12 @@ def handle_operation_step(user_text):
     operation = parse_operation(user_text)
     if operation is None:
         return (
-            "I didn't recognize that operation. Please choose one of these four:\n\n"
+            "I didn't recognize that operation or calculation. You can type a full question like:\n"
+            "- `Calculate 25 plus 35`\n"
+            "- `Subtract 25 from 90`\n"
+            "- `Multiply 12 by 8`\n"
+            "- `Divide 100 by 4`\n\n"
+            "Or choose one of these four operations:\n\n"
             f"{get_operation_menu()}\n\n"
             "Try typing `Addition`, `1`, or `+`."
         )
@@ -224,6 +271,105 @@ def handle_second_number_step(user_text):
     )
 
 
+def format_step_solution(operation, first_number, second_number, result):
+    """Format the step-by-step explanation using operations.build_steps."""
+    steps = build_steps(operation, first_number, second_number, result)
+    steps_text = "\n\n".join(steps)
+    return f"### Step-by-Step Solution\n\n{steps_text}"
+
+
+def handle_natural_language_request(parsed):
+    """Calculate a parsed natural-language request and offer step-by-step help."""
+    operation = parsed["operation"]
+    first_number = parsed["first_number"]
+    second_number = parsed["second_number"]
+    symbol = OPERATIONS[operation]["symbol"]
+
+    num1 = format_number(first_number)
+    num2 = format_number(second_number)
+
+    try:
+        result = calculate(operation, first_number, second_number)
+    except ValueError as error:
+        reset_calculation_state()
+        return (
+            f"I understood that as **`{num1} {symbol} {num2}`**, but I couldn't solve it:\n\n"
+            f"{error}\n\n"
+            "Try asking another calculation (like `Divide 100 by 4`) or choose an operation:\n\n"
+            f"{get_operation_menu()}"
+        )
+
+    answer = format_number(result)
+
+    # Remember this calculation in case the user asks for step-by-step details next
+    st.session_state.operation = operation
+    st.session_state.first_number = first_number
+    st.session_state.second_number = second_number
+    st.session_state.stage = "offer_steps"
+
+    return (
+        f"I understood that as **`{num1} {symbol} {num2}`**.\n\n"
+        f"### Answer\n\n"
+        f"`{num1} {symbol} {num2}` = **{answer}**\n\n"
+        "Would you like a **step-by-step explanation**?\n"
+        "- Reply **`yes`** (or **`steps`**) to see the steps.\n"
+        "- Reply **`no`** if you're all set.\n"
+        "- Or type a new calculation (like `Multiply 12 by 8`) or choose an operation (`1`–`4`)."
+    )
+
+
+def handle_offer_steps(user_text):
+    """Show the step-by-step explanation for the previous request or move on."""
+    cleaned = user_text.strip().lower()
+
+    if cleaned in YES_STEP_CHOICES:
+        operation = st.session_state.operation
+        first_number = st.session_state.first_number
+        second_number = st.session_state.second_number
+
+        try:
+            result = calculate(operation, first_number, second_number)
+        except ValueError as error:
+            reset_calculation_state()
+            return (
+                f"Something went wrong: {error}\n\n"
+                "Let's try another calculation!\n\n"
+                f"{get_operation_menu()}"
+            )
+
+        explanation = format_step_solution(
+            operation, first_number, second_number, result
+        )
+        reset_calculation_state()
+        return (
+            f"{explanation}\n\n"
+            "---\n\n"
+            "Ready for another problem? Ask a question (like `Subtract 25 from 90`) "
+            "or choose an operation:\n\n"
+            f"{get_operation_menu()}"
+        )
+
+    if cleaned in NO_STEP_CHOICES:
+        reset_calculation_state()
+        return (
+            "No problem! Let me know whenever you want to solve another calculation.\n\n"
+            "You can type a question directly or choose an operation:\n\n"
+            f"{get_operation_menu()}"
+        )
+
+    # Allow picking a new guided operation directly after an answer
+    if parse_operation(user_text) is not None:
+        reset_calculation_state()
+        return handle_operation_step(user_text)
+
+    return (
+        "Would you like to see the **step-by-step explanation** for that answer?\n"
+        "- Reply **`yes`** (or **`steps`**) to view it.\n"
+        "- Reply **`no`** to start fresh.\n"
+        "- Or type a new calculation like `Divide 100 by 4`."
+    )
+
+
 def handle_answer_mode_step(user_text):
     """Check the user's display preference, calculate the answer, and reset."""
     mode = parse_answer_mode(user_text)
@@ -253,9 +399,7 @@ def handle_answer_mode_step(user_text):
     if mode == "direct":
         response = f"### Answer\n\n`{num1} {symbol} {num2}` = **{answer}**"
     else:
-        steps = build_steps(operation, first_number, second_number, result)
-        steps_text = "\n\n".join(steps)
-        response = f"### Step-by-Step Solution\n\n{steps_text}"
+        response = format_step_solution(operation, first_number, second_number, result)
 
     # Prepare for the next problem without erasing chat history
     reset_calculation_state()
@@ -263,7 +407,7 @@ def handle_answer_mode_step(user_text):
     return (
         f"{response}\n\n"
         "---\n\n"
-        "Want to solve another problem? Choose an operation:\n\n"
+        "Want to solve another problem? Type a question directly or choose an operation:\n\n"
         f"{get_operation_menu()}"
     )
 
@@ -274,8 +418,21 @@ def generate_reply(user_text):
         reset_calculation_state()
         return (
             "No problem — let's start a fresh calculation!\n\n"
-            "Which operation would you like to do?\n\n"
+            "Type a question directly or choose an operation:\n\n"
             f"{get_operation_menu()}"
+        )
+
+    # Try natural-language parsing first so users can ask math questions anytime
+    parsed_request = parse_math_request(user_text)
+    if parsed_request is not None:
+        return handle_natural_language_request(parsed_request)
+
+    # Give a clear hint when the user enters 3+ numbers in one message
+    if len(extract_numbers(user_text)) > 2 and looks_like_math_request(user_text):
+        return (
+            "Right now I can solve one calculation with **two numbers** at a time "
+            "(for example, `Calculate 25 plus 35` or `Divide 100 by 4`).\n\n"
+            "Please split your problem into smaller steps and try again!"
         )
 
     stage = st.session_state.stage
@@ -288,6 +445,8 @@ def generate_reply(user_text):
         return handle_second_number_step(user_text)
     if stage == "choose_answer_mode":
         return handle_answer_mode_step(user_text)
+    if stage == "offer_steps":
+        return handle_offer_steps(user_text)
 
     # Safe fallback in case state ever becomes unexpected
     reset_calculation_state()
@@ -304,8 +463,16 @@ def render_sidebar():
         )
         st.subheader("Supported Operations")
         st.markdown(get_operation_menu())
+        st.subheader("Try Natural Language")
+        st.markdown(
+            "- `Calculate 25 plus 35`\n"
+            "- `Multiply 12 by 8`\n"
+            "- `Divide 100 by 4`\n"
+            "- `Subtract 25 from 90`"
+        )
         st.subheader("Helpful Tips")
         st.markdown(
+            "- Type a question directly or follow the guided menu.\n"
             "- Type `reset` anytime to restart the current problem.\n"
             "- Decimals (like `3.5`) and negative numbers (like `-8`) are supported.\n"
             "- Division by `0` is safely blocked."
