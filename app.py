@@ -5,9 +5,15 @@ All math calculations live in calculator/operations.py.
 """
 
 import math
+import re
 import streamlit as st
 
 from calculator.gemini_service import parse_with_gemini
+from calculator.graphing import (
+    DEFAULT_X_MAX,
+    DEFAULT_X_MIN,
+    generate_graph_data,
+)
 from calculator.nlp_parser import (
     extract_numbers,
     looks_like_math_request,
@@ -72,6 +78,18 @@ STEP_BY_STEP_CHOICES = {
 
 RESET_COMMANDS = {"reset", "restart", "start over", "cancel"}
 
+GRAPH_COMMAND_PATTERN = re.compile(
+    r"^(?:plot|graph|draw)\s+(.+)$", re.IGNORECASE | re.DOTALL
+)
+GRAPH_EQUATION_PATTERN = re.compile(
+    r"^(?:y|f\s*\(\s*x\s*\))\s*=\s*(.+)$", re.IGNORECASE | re.DOTALL
+)
+GRAPH_RANGE_PATTERN = re.compile(
+    r"^(?P<expr>.*?)\s+from\s+(?P<x_min>\S+)\s+to\s+(?P<x_max>\S+)\s*$",
+    re.IGNORECASE | re.DOTALL,
+)
+HAS_FROM_KEYWORD_PATTERN = re.compile(r"\bfrom\b", re.IGNORECASE)
+
 YES_STEP_CHOICES = {
     "y",
     "yes",
@@ -123,7 +141,8 @@ def get_welcome_message():
         "- `Calculate 25 plus 35`\n"
         "- `Subtract 25 from 90`\n"
         "- `Share 48 apples equally among 6 friends`\n"
-        "- `What is twenty-five plus thirty-five?`\n\n"
+        "- `What is twenty-five plus thirty-five?`\n"
+        "- `plot x^2 - 4` or `plot sin(x) from -5 to 5`\n\n"
         "Or choose an operation for a guided step-by-step chat:\n\n"
         f"{get_operation_menu()}\n\n"
         "You can reply with the name (like `Addition`), the number (`1`), or the symbol (`+`)."
@@ -156,18 +175,85 @@ def clear_chat():
     reset_calculation_state()
 
 
-def add_message(role, content):
+def render_graph(graph_spec):
+    """Render a JSON-safe graph_spec inside Streamlit using Altair and pandas."""
+    import altair as alt
+    import pandas as pd
+
+    points = graph_spec.get("points", [])
+    variable = graph_spec.get("variable", "x")
+    x_min = graph_spec.get("x_min", DEFAULT_X_MIN)
+    x_max = graph_spec.get("x_max", DEFAULT_X_MAX)
+    y_min = graph_spec.get("y_min")
+    y_max = graph_spec.get("y_max")
+    sample_count = graph_spec.get("sample_count", len(points))
+    valid_count = graph_spec.get("valid_point_count", 0)
+    has_gaps = bool(graph_spec.get("has_gaps"))
+
+    data_frame = pd.DataFrame(points)
+
+    curve = (
+        alt.Chart(data_frame)
+        .mark_line(strokeWidth=2.5)
+        .encode(
+            x=alt.X("x:Q", title=variable),
+            y=alt.Y("y:Q", title="y"),
+            tooltip=[
+                alt.Tooltip("x:Q", title=variable, format=".4g"),
+                alt.Tooltip("y:Q", title="y", format=".4g"),
+            ],
+        )
+    )
+
+    layers = []
+    if y_min is not None and y_max is not None and y_min <= 0 <= y_max:
+        layers.append(
+            alt.Chart(pd.DataFrame({"y": [0.0]}))
+            .mark_rule(color="#888888", strokeDash=[4, 4], opacity=0.6)
+            .encode(y="y:Q")
+        )
+    if x_min <= 0 <= x_max:
+        layers.append(
+            alt.Chart(pd.DataFrame({"x": [0.0]}))
+            .mark_rule(color="#888888", strokeDash=[4, 4], opacity=0.6)
+            .encode(x="x:Q")
+        )
+    layers.append(curve)
+
+    chart = alt.layer(*layers).properties(height=320)
+    st.altair_chart(chart, width="stretch")
+
+    st.caption(
+        f"Sampled {sample_count} points ({valid_count} valid) over "
+        f"{variable} ∈ [{x_min:g}, {x_max:g}]."
+    )
+    if has_gaps:
+        st.caption(
+            "Note: Possible discontinuities or asymptotes were detected. "
+            "Undefined sample points break the line, but poles falling strictly "
+            "between sampled points may still appear connected visually."
+        )
+
+
+def add_message(role, content, graph_spec=None):
     """Save a message to chat history and display it immediately."""
-    st.session_state.messages.append({"role": role, "content": content})
+    message = {"role": role, "content": content}
+    if graph_spec is not None:
+        message["graph_spec"] = graph_spec
+    st.session_state.messages.append(message)
     with st.chat_message(role):
         st.markdown(content)
+        if graph_spec is not None:
+            render_graph(graph_spec)
 
 
 def display_chat_history():
-    """Render all previous messages from the current session."""
+    """Render all previous messages (and saved graphs) from the current session."""
     for message in st.session_state.messages:
         with st.chat_message(message["role"]):
             st.markdown(message["content"])
+            if message.get("graph_spec") is not None:
+                render_graph(message["graph_spec"])
 
 
 def parse_operation(user_text):
@@ -199,6 +285,99 @@ def parse_answer_mode(user_text):
     if cleaned in STEP_BY_STEP_CHOICES:
         return "steps"
     return None
+
+
+def parse_graph_request(user_text):
+    """Detect explicit graph requests and optional `from <min> to <max>` bounds.
+
+    Returns:
+        - None when the message is not a graph request.
+        - {"error": str} when graph intent is clear but range syntax is invalid.
+        - {"expression": str, "x_min": float, "x_max": float} when valid.
+    """
+    cleaned = user_text.strip()
+    if not cleaned:
+        return None
+
+    cmd_match = GRAPH_COMMAND_PATTERN.match(cleaned)
+    if cmd_match:
+        body = cmd_match.group(1).strip()
+    elif GRAPH_EQUATION_PATTERN.match(cleaned):
+        body = cleaned
+    else:
+        return None
+
+    range_match = GRAPH_RANGE_PATTERN.match(body)
+    if range_match:
+        expr = range_match.group("expr").strip()
+        if not expr:
+            return {
+                "error": (
+                    "Please provide an expression to graph before `from`, "
+                    "for example: `plot sin(x) from -5 to 5`."
+                )
+            }
+        x_min = parse_number(range_match.group("x_min"))
+        x_max = parse_number(range_match.group("x_max"))
+        if x_min is None or x_max is None:
+            return {
+                "error": (
+                    "Invalid graph range bounds. Please provide finite numbers "
+                    "like `plot sin(x) from -5 to 5`."
+                )
+            }
+        if x_min >= x_max:
+            return {
+                "error": (
+                    "Invalid graph range: the starting value (`x_min`) must be "
+                    "strictly less than the ending value (`x_max`)."
+                )
+            }
+        return {"expression": expr, "x_min": x_min, "x_max": x_max}
+
+    if HAS_FROM_KEYWORD_PATTERN.search(body):
+        return {
+            "error": (
+                "Invalid graph range format. Please use `from <min> to <max>`, "
+                "for example: `plot sin(x) from -5 to 5`."
+            )
+        }
+
+    return {"expression": body, "x_min": DEFAULT_X_MIN, "x_max": DEFAULT_X_MAX}
+
+
+def handle_graph_request(graph_request):
+    """Run the safe graphing engine independently and return a structured reply."""
+    # Always interrupt any active guided flow while preserving chat history
+    reset_calculation_state()
+
+    if "error" in graph_request:
+        return {"content": graph_request["error"], "graph_spec": None}
+
+    expression = graph_request["expression"]
+    x_min = graph_request["x_min"]
+    x_max = graph_request["x_max"]
+
+    try:
+        result = generate_graph_data(expression, x_min=x_min, x_max=x_max)
+    except ValueError as error:
+        return {
+            "content": (
+                f"I couldn't graph `{expression}`:\n\n"
+                f"{error}\n\n"
+                "Try an example like `plot x^2 - 4` or `plot sin(x) from -5 to 5`."
+            ),
+            "graph_spec": None,
+        }
+
+    return {
+        "content": (
+            f"### Graph of `{result.expression}`\n\n"
+            f"Showing **{result.expression}** over "
+            f"`x ∈ [{x_min:g}, {x_max:g}]` *(calculated safely in Python)*."
+        ),
+        "graph_spec": result.graph_spec,
+    }
 
 
 def handle_operation_step(user_text):
@@ -360,6 +539,20 @@ def should_try_gemini(user_text, stage):
     return word_count >= 2 or looks_like_math_request(cleaned)
 
 
+def is_multi_number_math_request(user_text):
+    """Return True if the message mixes 3+ numbers with math words or symbols."""
+    return len(extract_numbers(user_text)) > 2 and looks_like_math_request(user_text)
+
+
+def get_multi_number_hint():
+    """Return the shared message for unsupported multi-number requests."""
+    return (
+        "Right now I can solve one calculation with **two numbers** at a time "
+        "(for example, `Calculate 25 plus 35` or `Divide 100 by 4`).\n\n"
+        "Please split your problem into smaller steps and try again!"
+    )
+
+
 def format_unsupported_reply(message, stage):
     """Build a friendly response when Gemini marks a request as unsupported."""
     if stage == "choose_operation":
@@ -471,36 +664,48 @@ def handle_answer_mode_step(user_text):
     )
 
 
-def generate_reply(user_text):
-    """Route the user's message to the correct step of the conversation."""
+def _text_response(content):
+    """Wrap a plain text reply in the structured response shape."""
+    return {"content": content, "graph_spec": None}
+
+
+def generate_response(user_text):
+    """Route the user's message and return `{'content': str, 'graph_spec': dict | None}`."""
     if user_text.strip().lower() in RESET_COMMANDS:
         reset_calculation_state()
-        return (
+        return _text_response(
             "No problem — let's start a fresh calculation!\n\n"
             "Type a question directly or choose an operation:\n\n"
             f"{get_operation_menu()}"
         )
 
-    # 1. Try fast local Stage 2 regex parsing first (no API call needed)
+    # 1. Explicit graph requests (run locally, never call Gemini)
+    graph_request = parse_graph_request(user_text)
+    if graph_request is not None:
+        return handle_graph_request(graph_request)
+
+    # 2. Try fast local Stage 2 regex parsing first (no API call needed)
     parsed_request = parse_math_request(user_text)
     if parsed_request is not None:
-        return handle_natural_language_request(parsed_request)
+        return _text_response(handle_natural_language_request(parsed_request))
 
     stage = st.session_state.stage
 
-    # 2. Try Stage 3 Gemini AI for flexible natural-language questions
+    # 3. Try Stage 3 Gemini AI for flexible natural-language questions
     if should_try_gemini(user_text, stage):
         gemini_result = parse_with_gemini(user_text)
         status = gemini_result.get("status")
 
         if status == "ok":
-            return handle_natural_language_request(gemini_result)
+            return _text_response(handle_natural_language_request(gemini_result))
 
         if status == "unsupported":
-            return format_unsupported_reply(gemini_result["message"], stage)
+            return _text_response(
+                format_unsupported_reply(gemini_result["message"], stage)
+            )
 
         if status == "not_math" and stage == "choose_operation":
-            return (
+            return _text_response(
                 f"{gemini_result['message']}\n\n"
                 "Try asking a math question like `Share 48 apples equally among 6 friends`, "
                 "or choose an operation:\n\n"
@@ -509,41 +714,40 @@ def generate_reply(user_text):
 
         if status == "error":
             # Preserve the clear local multi-number hint if Gemini is unavailable
-            if len(extract_numbers(user_text)) > 2 and looks_like_math_request(user_text):
-                return (
-                    "Right now I can solve one calculation with **two numbers** at a time "
-                    "(for example, `Calculate 25 plus 35` or `Divide 100 by 4`).\n\n"
-                    "Please split your problem into smaller steps and try again!"
-                )
+            if is_multi_number_math_request(user_text):
+                return _text_response(get_multi_number_hint())
             if stage == "choose_operation":
-                return (
+                return _text_response(
                     f"{gemini_result['message']}\n\n"
                     "You can still type a direct question or choose an operation:\n\n"
                     f"{get_operation_menu()}"
                 )
 
     # Give a clear hint when the user enters 3+ numbers in one message
-    if len(extract_numbers(user_text)) > 2 and looks_like_math_request(user_text):
-        return (
-            "Right now I can solve one calculation with **two numbers** at a time "
-            "(for example, `Calculate 25 plus 35` or `Divide 100 by 4`).\n\n"
-            "Please split your problem into smaller steps and try again!"
-        )
+    if is_multi_number_math_request(user_text):
+        return _text_response(get_multi_number_hint())
 
     if stage == "choose_operation":
-        return handle_operation_step(user_text)
+        return _text_response(handle_operation_step(user_text))
     if stage == "get_first_number":
-        return handle_first_number_step(user_text)
+        return _text_response(handle_first_number_step(user_text))
     if stage == "get_second_number":
-        return handle_second_number_step(user_text)
+        return _text_response(handle_second_number_step(user_text))
     if stage == "choose_answer_mode":
-        return handle_answer_mode_step(user_text)
+        return _text_response(handle_answer_mode_step(user_text))
     if stage == "offer_steps":
-        return handle_offer_steps(user_text)
+        return _text_response(handle_offer_steps(user_text))
 
     # Safe fallback in case state ever becomes unexpected
     reset_calculation_state()
-    return f"Let's start over! Which operation would you like?\n\n{get_operation_menu()}"
+    return _text_response(
+        f"Let's start over! Which operation would you like?\n\n{get_operation_menu()}"
+    )
+
+
+def generate_reply(user_text):
+    """Return the assistant's text reply (backward-compatible string API)."""
+    return generate_response(user_text)["content"]
 
 
 def render_sidebar():
@@ -562,6 +766,13 @@ def render_sidebar():
             "- `Subtract 25 from 90`\n"
             "- `Share 48 apples among 6 friends`\n"
             "- `What is twenty plus fifteen?`"
+        )
+        st.subheader("Try Graphs")
+        st.markdown(
+            "- `plot x^2 - 4`\n"
+            "- `graph y = 2x + 3`\n"
+            "- `draw sin(x)`\n"
+            "- `plot sin(x) from -5 to 5`"
         )
         st.subheader("Helpful Tips")
         st.markdown(
@@ -595,8 +806,12 @@ def main():
     user_input = st.chat_input("Type your reply here...")
     if user_input:
         add_message("user", user_input)
-        reply = generate_reply(user_input)
-        add_message("assistant", reply)
+        response = generate_response(user_input)
+        add_message(
+            "assistant",
+            response["content"],
+            graph_spec=response["graph_spec"],
+        )
 
 
 if __name__ == "__main__":
